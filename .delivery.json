@@ -1,0 +1,72 @@
+{
+    "schema_version": 2,
+    "project_name": "WaferInspectionGpu-swm",
+    "project_type": "csharp_app",
+    "category": "app",
+    "group": "晶圆检测 GPU",
+    "version_file": "VERSION",
+    "output_dir": "release",
+    "watch_enabled": true,
+    "debounce_seconds": 30,
+    "cooldown_minutes": 60,
+    "publish_mode": "smart_auto",
+    "doc_only_policy": "attach_or_draft",
+    "build_command": "powershell -ExecutionPolicy Bypass -File scripts/release.ps1",
+    "rules": [
+        {
+            "group": "doc",
+            "label": "说明文档",
+            "patterns": [
+                "release/docs/**"
+            ],
+            "exclude": []
+        },
+        {
+            "group": "app",
+            "label": "运行程序",
+            "patterns": [
+                "release/bin/**"
+            ],
+            "exclude": []
+        },
+        {
+            "group": "lib",
+            "label": "依赖库/DLL",
+            "patterns": [
+                "release/lib/**"
+            ],
+            "exclude": []
+        },
+        {
+            "group": "config",
+            "label": "配置文件",
+            "patterns": [
+                "release/config/**"
+            ],
+            "exclude": []
+        }
+    ],
+    "global_exclude": [
+        "**/.git/**",
+        "**/.vs/**",
+        "**/obj/**",
+        "**/Debug/**",
+        "**/__pycache__/**",
+        "**/node_modules/**",
+        "**/dbg*",
+        "**/*.pdb",
+        "**/*.obj",
+        "**/*.ilk",
+        "**/*.tlog",
+        "**/*.pyc",
+        "**/*.tmp",
+        "**/*.log",
+        "**/~$*",
+        "**/thumbs.db",
+        "**/.ds_store",
+        "**/.release_manifest.json",
+        "**/.release_notes.md",
+        "**/.gitkeep"
+    ],
+    "large_file_warn_mb": 300
+}
