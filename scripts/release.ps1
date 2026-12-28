@@ -6,6 +6,7 @@ param(
     [ValidateSet('auto', 'ai', 'manual')]
     [string]$Mode = 'auto',
     [switch]$SkipBuild,
+    [switch]$NoCleanStage,
     [switch]$AllowDocsOnly,
     [string]$Notes = ''
 )
@@ -14,6 +15,8 @@ $ErrorActionPreference = 'Stop'
 $ProjectRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $VersionFile = Join-Path $ProjectRoot 'VERSION'
 $ReleaseRoot = Join-Path $ProjectRoot 'release'
+$StageRoot = Join-Path $ProjectRoot '.release_staging'
+$DeliveryJsonPath = Join-Path $ProjectRoot '.delivery.json'
 $ProjectName = 'WaferInspectionGpu-swm'
 $RequireBinary = $true
 
@@ -56,73 +59,8 @@ if ($Bump -ne 'none') {
     }
 }
 
-# 2. 执行项目编译/打包（可通过 -SkipBuild 跳过）
-if ($EffectiveMode -eq 'ai') {
-    $env:DAILYPILOT_AI_RELEASE = '1'
-    $env:NO_POPUP = '1'
-}
-
-if (-not $SkipBuild) {
-    Write-Host "== 执行项目构建: $ProjectName ($CurrentVersion, 模式: $EffectiveMode) ==" -ForegroundColor Cyan
-    Push-Location $ProjectRoot
-    try {
-dotnet build SWM.csproj -c Release
-    }
-    finally {
-        Pop-Location
-    }
-}
-
-# 3. 汇总干净产物到 release/{docs,lib,bin,models,config}（支持相对路径与外部绝对路径）
+# 2. 先准备更新说明（使 Pre-Build 阶段 generate_version.ps1 能读取到当次说明）
 New-Item -ItemType Directory -Force -Path $ReleaseRoot | Out-Null
-$CopyMappings = @(
-    @{ Src = 'README.md'; Dst = 'docs' },
-    @{ Src = 'bin/Release/*.exe'; Dst = 'bin' },
-    @{ Src = 'bin/Release/*.dll'; Dst = 'bin' }
-)
-
-$CopiedFiles = @()
-foreach ($map in $CopyMappings) {
-    if ([System.IO.Path]::IsPathRooted($map.Src)) {
-        $srcPath = $map.Src
-    } else {
-        $srcPath = Join-Path $ProjectRoot $map.Src
-    }
-    $dstDir = Join-Path $ReleaseRoot $map.Dst
-    if (Test-Path -Path $srcPath) {
-        $matched = Get-ChildItem -Path $srcPath -File -ErrorAction SilentlyContinue
-        foreach ($f in $matched) {
-            if ($f.Name -like 'dbg*' -or $f.Extension -in @('.pdb', '.obj', '.ilk', '.tlog', '.tmp', '.pyc', '.exp')) {
-                continue
-            }
-            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dstDir $f.Name) -Force
-            $CopiedFiles += (Join-Path $map.Dst $f.Name).Replace('\', '/')
-        }
-    }
-}
-
-# 4. 核心产物完整性门禁：防止二进制/应用类项目仅收口文档漏发 DLL/EXE
-$ReleaseFiles = @(
-    Get-ChildItem -Path $ReleaseRoot -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { -not $_.Name.StartsWith('.release_') }
-)
-if ($RequireBinary -and -not $AllowDocsOnly) {
-    $BinExts = @('.dll', '.exe', '.lib', '.pyd', '.onnx', '.pt', '.engine', '.zip', '.msi')
-    $HasBinary = $false
-    foreach ($rf in $ReleaseFiles) {
-        $relItem = $rf.FullName.Substring($ReleaseRoot.Length).TrimStart('\', '/').Replace('\', '/').ToLower()
-        if ($relItem.StartsWith('lib/') -or $relItem.StartsWith('bin/') -or $relItem.StartsWith('models/') -or ($rf.Extension.ToLower() -in $BinExts)) {
-            $HasBinary = $true
-            break
-        }
-    }
-    if (-not $HasBinary) {
-        throw "拦截异常发布：当前 release/ 仅包含说明文档，未检测到核心二进制产物，请检查工程 <OutDir> 或 scripts/release.ps1 的 CopyMappings！"
-    }
-}
-
-# 5. 写入更新说明与收口清单（仅手动模式在未传 Notes 时从 Git 提交历史自动生成）
 $NotesPath = Join-Path $ReleaseRoot '.release_notes.md'
 if ($Notes) {
     Set-Content -LiteralPath $NotesPath -Value $Notes -Encoding UTF8
@@ -151,6 +89,146 @@ if ($Notes) {
     Set-Content -LiteralPath $NotesPath -Value "v$CurrentVersion AI 自动发布归档" -Encoding UTF8
 }
 
+# 3. 执行项目编译/打包（可通过 -SkipBuild 跳过）
+if ($EffectiveMode -eq 'ai') {
+    $env:DAILYPILOT_AI_RELEASE = '1'
+    $env:NO_POPUP = '1'
+}
+
+if (-not $SkipBuild) {
+    Write-Host "== 执行项目构建: $ProjectName ($CurrentVersion, 模式: $EffectiveMode) ==" -ForegroundColor Cyan
+    Push-Location $ProjectRoot
+    try {
+dotnet build SWM.csproj -c Release
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+# 4. 读取 .delivery.json 单一真相源（sources 与 required_artifacts），Clean Stage 干净收口
+$CopyMappings = @(
+    @{ Src = 'README.md'; Dst = 'docs' },
+    @{ Src = 'bin/Release/*.exe'; Dst = 'bin' },
+    @{ Src = 'bin/Release/*.dll'; Dst = 'bin' }
+)
+$RequiredArtifacts = @()
+if (Test-Path -LiteralPath $DeliveryJsonPath) {
+    try {
+        $DeliveryCfg = Get-Content -LiteralPath $DeliveryJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($DeliveryCfg.sources -and $DeliveryCfg.sources.Count -gt 0) {
+            $CopyMappings = @()
+            foreach ($s in $DeliveryCfg.sources) {
+                if ($s.src -and $s.dst) {
+                    $CopyMappings += @{ Src = [string]$s.src; Dst = [string]$s.dst }
+                }
+            }
+        }
+        if ($DeliveryCfg.required_artifacts -and $DeliveryCfg.required_artifacts.Count -gt 0) {
+            $RequiredArtifacts = @($DeliveryCfg.required_artifacts | ForEach-Object { [string]$_ })
+        }
+    } catch {
+        Write-Host "提示：解析 .delivery.json 失败，回退使用脚本默认映射。" -ForegroundColor DarkYellow
+    }
+}
+
+$UseCleanStage = (-not $NoCleanStage) -and ($CopyMappings.Count -gt 0)
+$TargetRoot = if ($UseCleanStage) { $StageRoot } else { $ReleaseRoot }
+if ($UseCleanStage) {
+    if (Test-Path -LiteralPath $StageRoot) {
+        Remove-Item -LiteralPath $StageRoot -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
+}
+
+$CopiedFiles = @()
+foreach ($map in $CopyMappings) {
+    if ([System.IO.Path]::IsPathRooted($map.Src)) {
+        $srcPath = $map.Src
+    } else {
+        $srcPath = Join-Path $ProjectRoot $map.Src
+    }
+    $dstDir = Join-Path $TargetRoot $map.Dst
+    if (Test-Path -Path $srcPath) {
+        $matched = Get-ChildItem -Path $srcPath -File -ErrorAction SilentlyContinue
+        foreach ($f in $matched) {
+            $lowerName = $f.Name.ToLower()
+            if (
+                $lowerName -like 'dbg*' -or
+                $lowerName -like '*-bak.*' -or
+                $lowerName -like '*_old.*' -or
+                $lowerName -like '*_backup.*' -or
+                $f.Extension.ToLower() -in @('.pdb', '.obj', '.ilk', '.tlog', '.tmp', '.pyc', '.exp', '.bak')
+            ) {
+                continue
+            }
+            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dstDir $f.Name) -Force
+            $CopiedFiles += (Join-Path $map.Dst $f.Name).Replace('\', '/')
+        }
+    }
+}
+
+# 5. 核心产物与必含清单门禁校验（失败直接中止并清理 staging，不破坏旧 release/）
+$CheckFiles = @(
+    Get-ChildItem -Path $TargetRoot -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { -not $_.Name.StartsWith('.release_') }
+)
+try {
+    if ($RequireBinary -and -not $AllowDocsOnly) {
+        $BinExts = @('.dll', '.exe', '.lib', '.pyd', '.onnx', '.pt', '.engine', '.zip', '.msi')
+        $HasBinary = $false
+        foreach ($rf in $CheckFiles) {
+            $relItem = $rf.FullName.Substring($TargetRoot.Length).TrimStart('\', '/').Replace('\', '/').ToLower()
+            if ($relItem.StartsWith('lib/') -or $relItem.StartsWith('bin/') -or $relItem.StartsWith('models/') -or ($rf.Extension.ToLower() -in $BinExts)) {
+                $HasBinary = $true
+                break
+            }
+        }
+        if (-not $HasBinary) {
+            throw "拦截异常发布：当前 release/ 仅包含说明文档，未检测到核心二进制产物，请检查工程 <OutDir> 或 .delivery.json 的 sources！"
+        }
+    }
+
+    if ($RequiredArtifacts.Count -gt 0) {
+        $RelSet = @($CheckFiles | ForEach-Object {
+            $_.FullName.Substring($TargetRoot.Length).TrimStart('\', '/').Replace('\', '/')
+        })
+        $MissingReq = @()
+        foreach ($reqPat in $RequiredArtifacts) {
+            $normPat = $reqPat.Replace('\', '/').TrimStart('/')
+            if ($normPat.ToLower().StartsWith('release/')) {
+                $normPat = $normPat.Substring(8)
+            }
+            $hit = $false
+            foreach ($r in $RelSet) {
+                if ($r -like $normPat) {
+                    $hit = $true
+                    break
+                }
+            }
+            if (-not $hit) {
+                $MissingReq += $reqPat
+            }
+        }
+        if ($MissingReq.Count -gt 0) {
+            throw "拦截异常发布：缺少必含产物（required_artifacts）：$($MissingReq -join ', ')"
+        }
+    }
+
+    if ($UseCleanStage) {
+        Get-ChildItem -LiteralPath $ReleaseRoot -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne '.release_notes.md' } |
+            Remove-Item -Recurse -Force
+        Get-ChildItem -LiteralPath $StageRoot -Force -ErrorAction SilentlyContinue |
+            Move-Item -Destination $ReleaseRoot -Force
+    }
+} finally {
+    if (Test-Path -LiteralPath $StageRoot) {
+        Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $NotesText = ''
 if (Test-Path -LiteralPath $NotesPath) {
     $NotesText = (Get-Content -LiteralPath $NotesPath -Raw -Encoding UTF8).Trim()
@@ -160,23 +238,45 @@ $ManifestObj = @{
     project = $ProjectName
     version = $CurrentVersion
     mode = $EffectiveMode
+    clean_stage = $UseCleanStage
     generated_at = (Get-Date).ToString('s')
     files = $CopiedFiles
 }
 $ManifestPath = Join-Path $ReleaseRoot '.release_manifest.json'
 $ManifestObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
 
-# 6. 通知本地 DailyPilot 自动拾取归档（未启动则静默忽略）
+# 6. 自动读取当前 Git 分支与提交，通知本地 DailyPilot 自动拾取归档（未启动则静默忽略）
+$GitBranch = ''
+$GitCommit = ''
+if (Test-Path -LiteralPath (Join-Path $ProjectRoot '.git')) {
+    Push-Location $ProjectRoot
+    try {
+        $gb = git rev-parse --abbrev-ref HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $gb) {
+            $GitBranch = $gb.Trim()
+        }
+        $gc = git rev-parse --short HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $gc) {
+            $GitCommit = $gc.Trim()
+        }
+    } catch {
+    } finally {
+        Pop-Location
+    }
+}
+
 $TriggerSource = if ($EffectiveMode -eq 'ai') { 'ai' } else { 'script' }
 try {
     $Payload = @{
         project_path = $ProjectRoot
         version = $CurrentVersion
         notes = $NotesText
+        git_branch = $GitBranch
+        git_commit = $GitCommit
         trigger = $TriggerSource
     } | ConvertTo-Json -Depth 3
     Invoke-RestMethod -Uri 'http://127.0.0.1:18900/api/delivery/trigger' -Method Post -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($Payload)) -TimeoutSec 5 | Out-Null
-    Write-Host "已通知 DailyPilot 归档：$ProjectName v$CurrentVersion (trigger=$TriggerSource)" -ForegroundColor Green
+    Write-Host "已通知 DailyPilot 归档：$ProjectName v$CurrentVersion (branch=$GitBranch, trigger=$TriggerSource)" -ForegroundColor Green
 } catch {
     Write-Host "提示：DailyPilot 暂未启动，产物已就绪于 $ReleaseRoot，下次启动后将自动巡检拾取。" -ForegroundColor DarkGray
 }

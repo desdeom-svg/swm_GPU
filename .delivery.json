@@ -12,6 +12,21 @@
     "publish_mode": "smart_auto",
     "doc_only_policy": "attach_or_draft",
     "build_command": "powershell -ExecutionPolicy Bypass -File scripts/release.ps1",
+    "sources": [
+        {
+            "src": "README.md",
+            "dst": "docs"
+        },
+        {
+            "src": "bin/Release/*.exe",
+            "dst": "bin"
+        },
+        {
+            "src": "bin/Release/*.dll",
+            "dst": "bin"
+        }
+    ],
+    "required_artifacts": [],
     "rules": [
         {
             "group": "doc",
@@ -19,7 +34,13 @@
             "patterns": [
                 "release/docs/**"
             ],
-            "exclude": []
+            "exclude": [
+                "*.csv",
+                "*.tsv",
+                "*.log",
+                "*compare*",
+                "*probe*"
+            ]
         },
         {
             "group": "app",
@@ -61,6 +82,13 @@
         "**/*.pyc",
         "**/*.tmp",
         "**/*.log",
+        "**/*.bak",
+        "**/*-bak.*",
+        "**/*_old.*",
+        "**/*_backup.*",
+        "**/compare_*.csv",
+        "**/*_test.exe",
+        "**/*smoke*.exe",
         "**/~$*",
         "**/thumbs.db",
         "**/.ds_store",
@@ -68,5 +96,22 @@
         "**/.release_notes.md",
         "**/.gitkeep"
     ],
+    "guard_rules": {
+        "enabled": true,
+        "max_suspicious_new_files": 2,
+        "suspicious_exts": [
+            ".csv",
+            ".tsv",
+            ".log",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".bmp",
+            ".txt"
+        ],
+        "binary_size_change_pct": 50,
+        "max_count_increase_pct": 50,
+        "max_count_decrease_pct": 30
+    },
     "large_file_warn_mb": 300
 }
